@@ -19,7 +19,7 @@ resource "aws_key_pair" "builder" {
   public_key = file(pathexpand(var.public_key_path))
 }
 
-# Firewall for the instance: SSH and the app port in, everything out
+# Firewall for the instance: SSH and the app port in; only DNS, HTTP and HTTPS out
 resource "aws_security_group" "builder" {
   name        = "builder-sg"
   description = "SSH and the app port for the builder instance"
@@ -41,11 +41,37 @@ resource "aws_security_group" "builder" {
     cidr_blocks = [var.allowed_cidr]
   }
 
+  # AWS never filters traffic to its own DNS resolver and time service;
+  # these two rules matter when the instance uses an outside DNS server
   egress {
-    description = "All outbound: package downloads and image pulls"
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
+    description = "DNS"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "udp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "DNS over TCP"
+    from_port   = 53
+    to_port     = 53
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "HTTP: Ubuntu package mirrors"
+    from_port   = 80
+    to_port     = 80
+    protocol    = "tcp"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  egress {
+    description = "HTTPS: Docker repository and image pulls"
+    from_port   = 443
+    to_port     = 443
+    protocol    = "tcp"
     cidr_blocks = ["0.0.0.0/0"]
   }
 
@@ -61,6 +87,18 @@ resource "aws_instance" "builder" {
   key_name                    = aws_key_pair.builder.key_name
   user_data                   = file("${path.module}/install-docker.sh")
   user_data_replace_on_change = true # a changed script means a new instance, so the script really runs
+
+  metadata_options {
+    http_endpoint               = "enabled"
+    http_tokens                 = "required" # IMDSv2 only: a forged request can't read the instance's credentials
+    http_put_response_hop_limit = 1          # metadata answers the instance itself, not containers on it
+  }
+
+  root_block_device {
+    encrypted   = true # disk encrypted at rest
+    volume_type = "gp3"
+    volume_size = 20
+  }
 
   tags = { Name = "builder" }
 }

@@ -35,10 +35,22 @@ variable "private_key_path" {
 }
 
 variable "allowed_cidr" {
-  description = "Who may reach SSH and the app port"
+  description = "Who may reach SSH and the app port, as one CIDR range, e.g. your own IP as x.x.x.x/32"
   type        = string
-  default     = "0.0.0.0/0"
+  # No default on purpose: whoever runs this must decide who gets in
+
+  validation {
+    condition     = can(cidrhost(var.allowed_cidr, 0))
+    error_message = "allowed_cidr must be a valid CIDR range, for example 203.0.113.5/32."
+  }
+
+  validation {
+    condition     = var.allowed_cidr != "0.0.0.0/0"
+    error_message = "Opening SSH to the whole internet (0.0.0.0/0) is not allowed: use your own IP as x.x.x.x/32."
+  }
 }
+
+
 
 variable "app_port" {
   description = "The application's port (domainops-web listens on 5001)"
