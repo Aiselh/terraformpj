@@ -1,0 +1,11 @@
+# Terraform working files, saved plans and state (state can hold IDs, IPs and other sensitive data)
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+crash.log
+# Your own variable values (for example your IP address)
+*.tfvars
+# SSH keys, never committed
+builder_key*
+*.pem
