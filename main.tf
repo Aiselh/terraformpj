@@ -80,12 +80,19 @@ resource "aws_security_group" "builder" {
 
 # The instance named "builder"; install-docker.sh runs on first boot (user data)
 resource "aws_instance" "builder" {
-  ami                         = var.ami_id
-  instance_type               = var.instance_type
-  subnet_id                   = sort(data.aws_subnets.public.ids)[0]
-  vpc_security_group_ids      = [aws_security_group.builder.id]
-  key_name                    = aws_key_pair.builder.key_name
-  user_data                   = file("${path.module}/install-docker.sh")
+  ami                    = var.ami_id
+  instance_type          = var.instance_type
+  subnet_id              = sort(data.aws_subnets.public.ids)[0]
+  vpc_security_group_ids = [aws_security_group.builder.id]
+  key_name               = aws_key_pair.builder.key_name
+  # Docker only, or K3s + Argo CD + the gitopspj bootstrap when install_kubernetes = true.
+  # replace() strips Windows line endings, which would break the script if an editor added them.
+  user_data = var.install_kubernetes ? replace(templatefile("${path.module}/install-k3s-argocd.sh.tftpl", {
+    k3s_version     = var.k3s_version
+    argocd_version  = var.argocd_version
+    gitops_raw_base = "https://raw.githubusercontent.com/${var.gitops_repo}/${var.gitops_revision}"
+    bootstrap_files = join(" ", var.gitops_bootstrap_files)
+  }), "\r", "") : file("${path.module}/install-docker.sh")
   user_data_replace_on_change = true # a changed script means a new instance, so the script really runs
 
   metadata_options {
@@ -101,4 +108,11 @@ resource "aws_instance" "builder" {
   }
 
   tags = { Name = "builder" }
+
+  lifecycle {
+    precondition {
+      condition     = !var.install_kubernetes || !contains(["t3.nano", "t3.micro", "t3.small"], var.instance_type)
+      error_message = "K3s + Argo CD needs at least 4 GiB of memory: set instance_type = \"t3.medium\" or bigger."
+    }
+  }
 }

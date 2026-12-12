@@ -1,0 +1,115 @@
+#!/bin/bash
+# First boot (bonus): installs K3s (a small Kubernetes) and Argo CD, then points Argo CD at gitopspj,
+# so the cluster builds the rest of itself from Git.
+# Terraform renders this file with templatefile(): it fills in the four values in the block below.
+# Any other dollar-brace a bash line needs is written with a double dollar, so Terraform leaves it alone.
+# Works on a real EC2 instance (systemd) and on Floci, whose instances are containers without systemd.
+set -euxo pipefail
+exec > >(tee -a /var/log/install-k3s.log) 2>&1   # keep a log you can read over SSH
+trap 'echo "k3s-argocd-install-FAILED at line $LINENO"' ERR   # a clear marker in the log if any step fails
+
+# ---- Values from Terraform (variables.tf) ----
+K3S_VERSION="${k3s_version}"
+ARGOCD_VERSION="${argocd_version}"
+GITOPS_RAW="${gitops_raw_base}"          # raw file address of gitopspj at the chosen branch
+BOOTSTRAP_FILES="${bootstrap_files}"     # applied once, in this order; Argo CD takes over after that
+
+export DEBIAN_FRONTEND=noninteractive
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+K3S_ARGS="--disable=traefik --disable=servicelb"   # no ingress controller or load balancer: nothing is published
+
+apt-get update
+apt-get install -y ca-certificates curl
+
+if [ -d /run/systemd/system ]; then
+  # Real VM: the official installer sets K3s up as a systemd service
+  curl -sfL https://get.k3s.io | INSTALL_K3S_VERSION="$K3S_VERSION" INSTALL_K3S_EXEC="server $K3S_ARGS" sh -
+else
+  # Floci: the instance is a privileged container without systemd, so K3s is started by hand
+  url="https://github.com/k3s-io/k3s/releases/download/$${K3S_VERSION/+/%2B}"
+  cd /tmp
+  curl -sfLo k3s "$url/k3s"
+  curl -sfLo sha256sum-amd64.txt "$url/sha256sum-amd64.txt"
+  grep ' k3s$' sha256sum-amd64.txt | sha256sum -c -   # refuse a binary that doesn't match the release checksum
+  install -m 0755 k3s /usr/local/bin/k3s
+  ln -sf /usr/local/bin/k3s /usr/local/bin/kubectl
+
+  # cgroup v2: move this container's processes into a child group, so K3s may hand out CPU and memory limits
+  if [ -f /sys/fs/cgroup/cgroup.controllers ]; then
+    mkdir -p /sys/fs/cgroup/init
+    for _ in $(seq 1 50); do
+      xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null && break
+      sleep 0.1
+    done
+    sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control
+  fi
+  [ -e /dev/kmsg ] || ln -s /dev/console /dev/kmsg    # the kubelet reads kernel messages from here
+  mount --make-rshared /                              # lets Kubernetes share volume mounts with pods
+
+  # native snapshotter: overlayfs can't run on top of the container's own overlay filesystem
+  # conntrack-max-per-core=0: kube-proxy must not change kernel settings a container can't touch
+  # shellcheck disable=SC2086  # K3S_ARGS is split into separate flags on purpose
+  setsid nohup k3s server $K3S_ARGS --snapshotter=native --kube-proxy-arg=conntrack-max-per-core=0 \
+    > /var/log/k3s.log 2>&1 < /dev/null &
+fi
+
+# Wait until the node has registered (the API answers a few seconds before the node exists), then until it is Ready
+for _ in $(seq 1 100); do
+  [ -n "$(kubectl get nodes --no-headers 2>/dev/null)" ] && break
+  sleep 3
+done
+kubectl wait --for=condition=Ready node --all --timeout=300s
+
+# Pods ask the cluster's DNS (CoreDNS), which doesn't know host.docker.internal (Docker Desktop's name for
+# your machine, where Floci listens): only the instance's own resolver does. Give CoreDNS the same entry,
+# the way minikube adds host.minikube.internal, so Velero in the cluster reaches Floci. Skipped on real EC2.
+HOST_IP=$(getent ahostsv4 host.docker.internal | awk '{print $1; exit}' || true)
+if [ -n "$HOST_IP" ]; then
+  kubectl apply -f - <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: coredns-custom
+  namespace: kube-system
+data:
+  host-docker-internal.server: |
+    host.docker.internal:53 {
+      hosts {
+        $HOST_IP host.docker.internal
+      }
+    }
+EOF
+  for _ in $(seq 1 100); do kubectl -n kube-system get deployment coredns >/dev/null 2>&1 && break; sleep 3; done
+  kubectl -n kube-system rollout restart deployment/coredns   # load the new entry now
+fi
+
+# Argo CD, pinned to the same version as the minikube cluster.
+# Server-side apply: Argo CD's CRDs are too large for a normal (client-side) apply.
+kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
+kubectl apply -n argocd --server-side --force-conflicts \
+  -f "https://raw.githubusercontent.com/argoproj/argo-cd/$ARGOCD_VERSION/manifests/install.yaml"
+kubectl wait --for=condition=Established --timeout=120s \
+  crd/applications.argoproj.io crd/applicationsets.argoproj.io crd/appprojects.argoproj.io
+
+# Bootstrap right away: the cluster accepts these objects as soon as Argo CD's CRDs exist, and Argo CD
+# works through them once its pods are up. Projects first (an Application needs its project), then the
+# ApplicationSet and platform apps. From here on, Git is the only way to change the cluster.
+for f in $BOOTSTRAP_FILES; do
+  kubectl apply -f "$GITOPS_RAW/$f"
+done
+
+# Argo CD's web UI on the instance's own 127.0.0.1:8080 only: reach it through an SSH tunnel, no port is opened.
+# The loop keeps retrying until argocd-server is up, and restarts the port-forward if its pod is replaced.
+setsid nohup bash -c 'while true; do kubectl -n argocd port-forward --address 127.0.0.1 svc/argocd-server 8080:443; sleep 5; done' \
+  > /var/log/argocd-port-forward.log 2>&1 < /dev/null &
+
+# Now wait for Argo CD itself. "Available" rather than rollout status: on Floci the first pull of the
+# Argo CD image can outlast a Deployment's 10-minute progress deadline, and rollout status gives up
+# at that point even though the pods are still on their way.
+kubectl -n argocd wait --for=condition=Available --timeout=1800s \
+  deployment/argocd-redis deployment/argocd-repo-server deployment/argocd-server deployment/argocd-applicationset-controller
+kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=1800s
+
+kubectl get nodes -o wide
+kubectl -n argocd get applications
+echo "k3s-argocd-install-done"

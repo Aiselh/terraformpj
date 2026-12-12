@@ -24,6 +24,22 @@ Security group rules are stored but not enforced.
 - State, plans, `.tfvars` and keys are git-ignored. For a team, use a remote backend with encryption
   and state locking (for example S3 with `use_lockfile = true`).
 
+## Bonus: Kubernetes (K3s) + Argo CD on the instance
+
+Set `install_kubernetes = true` and `instance_type = "t3.medium"` in `terraform.tfvars`, then `terraform apply`.
+User data (`install-k3s-argocd.sh.tftpl`) installs pinned K3s and Argo CD, then applies the gitopspj bootstrap
+files (`gitops_bootstrap_files`): the AppProjects, the ApplicationSet and the `clusters/k3s-builder` parent app.
+Argo CD builds the rest from Git: domainops-web, Headlamp and Velero.
+
+Setup takes 5-10 minutes after apply (`/var/log/install-k3s.log` ends with `k3s-argocd-install-done`).
+Two secrets are then created by hand over SSH, never in user data (it is stored in Terraform state):
+`dockerhub-pull` in `digital` (read-only Docker Hub token) and `velero-credentials` in `velero`.
+
+Argo CD's UI listens only on the instance's 127.0.0.1:8080. Reach it through an SSH tunnel, with no port opened:
+`ssh -i ~/.ssh/builder_key -p <port> -N -L 9443:127.0.0.1:8080 root@localhost`, then https://localhost:9443.
+
+Velero on this cluster has its own bucket, `velero-backups-k3s` (`backup-storage/`, workspace `k3s`).
+
 ## Real AWS
 In `provider.tf`, delete `access_key`, `secret_key`, the three `skip_*` lines and the `endpoints` block,
 log in with `aws login`, and SSH as `ubuntu@<instance_public_ip>`.

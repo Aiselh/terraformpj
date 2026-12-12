@@ -22,3 +22,8 @@ output "instance_id" {
   description = "ID of the builder instance"
   value       = aws_instance.builder.id
 }
+
+output "kubernetes_next_steps" {
+  description = "What to do after apply when install_kubernetes = true"
+  value       = var.install_kubernetes ? "Setup takes about 5-10 minutes. Watch it over SSH: tail -f /var/log/install-k3s.log (done when it prints k3s-argocd-install-done)" : null
+}

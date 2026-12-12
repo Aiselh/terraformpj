@@ -1,11 +1,16 @@
+# One bucket per Terraform workspace: "default" keeps the original name (minikube's bucket);
+# any other workspace gets its own, e.g. workspace "k3s" -> velero-backups-k3s
+locals {
+  bucket_name = terraform.workspace == "default" ? var.bucket_name : "${var.bucket_name}-${terraform.workspace}"
+}
 # Bucket where Velero stores Kubernetes backups.
 # Lives in its own folder and state, so destroying the builder instance never touches the backups.
 resource "aws_s3_bucket" "velero" {
-  bucket        = var.bucket_name
+  bucket        = local.bucket_name
   force_destroy = false # refuse to delete the bucket while it still holds backups
 
   tags = {
-    Name    = var.bucket_name
+    Name    = local.bucket_name
     Purpose = "velero-backups"
   }
 }

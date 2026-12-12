@@ -57,3 +57,50 @@ variable "app_port" {
   type        = number
   default     = 5001
 }
+
+# ---- Bonus: Kubernetes (K3s) + Argo CD on the instance ----
+
+variable "install_kubernetes" {
+  description = "true = K3s + Argo CD + the gitopspj bootstrap (needs t3.medium or bigger); false = Docker only"
+  type        = bool
+  default     = false
+}
+
+variable "k3s_version" {
+  description = "Pinned K3s release"
+  type        = string
+  default     = "v1.36.7+k3s1"
+}
+
+variable "argocd_version" {
+  description = "Pinned Argo CD release (the same as on minikube)"
+  type        = string
+  default     = "v3.6.3"
+}
+
+variable "gitops_repo" {
+  description = "Public GitHub repository Argo CD builds the cluster from, as owner/name"
+  type        = string
+  default     = "Aiselh/gitopspj"
+}
+
+variable "gitops_revision" {
+  description = "Branch of gitopspj the cluster follows"
+  type        = string
+  default     = "main"
+}
+
+variable "gitops_bootstrap_files" {
+
+  description = "Files in gitopspj applied once at boot, in this order; Argo CD takes over after that"
+  type        = list(string)
+  default = [
+    "projects/default.yaml",
+    "projects/apps.yaml",
+    "projects/platform.yaml",
+    "ApplicationSet/systems-manifests.yaml",
+    "clusters/k3s-builder/platform-apps.yaml", # Headlamp (shared) + this cluster's own Velero
+    # "platform/apps/headlamp.yaml",  # now arrives through clusters/k3s-builder/platform-apps.yaml
+    # "platform/apps/velero.yaml",  # left out: its settings reach Floci at minikube's address
+  ]
+}
